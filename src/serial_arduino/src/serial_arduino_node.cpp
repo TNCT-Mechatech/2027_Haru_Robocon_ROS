@@ -4,55 +4,23 @@
 #include "SerialBridge.hpp"
 #include "LinuxHardwareSerial.hpp"
 
+#include <algorithm>
 #include <chrono>
-#include <cstdint>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <string>
 
 
 //==================================================
 // シリアルポート
-//==================================================
-
-#define SERIAL_PATH_1 "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0"
-//"/dev/ttyACM0"
-
-#define SERIAL_PATH_2 "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.4:1.0"
+// MEGA:
+#define SERIAL_PATH_MEGA "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.4:1.0"
 //"/dev/ttyACM1"
-    
-//==================================================
-// ジョイスティック最大値
-//==================================================
 
 #define MAX_VALUE (255 * 0.8)
 #define DPAD_VALUE (MAX_VALUE * 0.7)
-
-
-//==================================================
-// Raspberry Pi → Leonardo
-//==================================================
-
-typedef struct __attribute__((packed))
-{
-    int16_t joyX;
-    int16_t joyY;
-    int16_t joyRot;
-
-    uint8_t buttonGear;
-    uint8_t buttonGearBack;
-    uint8_t buttonSol;
-
-} JoyData_t;
-
-
-//==================================================
-// Leonardo → Raspberry Pi
-//==================================================
-
-typedef struct
-{
-} ResponseData_t;
-
+#define DPAD_ACCELERATION 300.0f
 
 //==================================================
 // Raspberry Pi → MEGA
@@ -77,8 +45,12 @@ typedef struct
     uint8_t buttonLookUp;
     uint8_t buttonLookDown;
 
-
+    int16_t joyX;
+    int16_t joyY;
+    int16_t joyRot;
 } MEGA_t;
+
+static_assert(sizeof(MEGA_t) == 18, "MEGA_t wire format must be 18 bytes");
 
 
 //==================================================
@@ -91,7 +63,7 @@ typedef struct
     uint8_t buttonB;
     uint8_t buttonX;
 
-} MEGA_Response_t;
+} Pi_t;
 
 
 //==================================================
@@ -105,7 +77,7 @@ public:
     SerialArduinoNode()
         : Node("serial_arduino")
     {
-        init_serial(SERIAL_PATH_1);
+        init_serial(SERIAL_PATH_MEGA);
 
         //==========================================
         // Controller 1
@@ -160,6 +132,11 @@ public:
         last_controller2_time_ =
             start_time_;
 
+        // 未接続警告の初期時刻
+        last_controller1_warning_time_ = start_time_;
+        last_controller2_warning_time_ = start_time_;
+
+        last_dpad_update_time_ = start_time_;
 
         RCLCPP_INFO(
             get_logger(),
@@ -169,9 +146,6 @@ public:
 
     ~SerialArduinoNode()
     {
-        delete bridge1_;
-        delete serial1_;
-
         delete bridge2_;
         delete serial2_;
     }
@@ -183,10 +157,8 @@ private:
     // シリアル
     //==================================================
 
-    LinuxHardwareSerial *serial1_ = nullptr;
     LinuxHardwareSerial *serial2_ = nullptr;
 
-    SerialBridge *bridge1_ = nullptr;
     SerialBridge *bridge2_ = nullptr;
 
 
@@ -194,18 +166,21 @@ private:
     // SerialBridge Message
     //==================================================
 
-    sb::Message<JoyData_t> joy_msg_{};
-    sb::Message<ResponseData_t> response_msg_{};
-
     sb::Message<MEGA_t> mega_msg_{};
-    sb::Message<MEGA_Response_t> mega_response_msg_{};
+    sb::Message<Pi_t> mega_response_msg_{};
 
 
     //==================================================
     // コントローラー入力
     //==================================================
 
-    JoyData_t joy1_data_ = {};
+    float dpad_current_x_ = 0.0f;
+    float dpad_current_y_ = 0.0f;
+    float dpad_target_x_ = 0.0f;
+    float dpad_target_y_ = 0.0f;
+    bool stick_control_active_ = false;
+    std::chrono::steady_clock::time_point last_dpad_update_time_;
+
 
 
     //==================================================
@@ -265,38 +240,12 @@ private:
     bool init_serial(const std::string &port)
     {
         //==========================================
-        // Leonardo
-        //==========================================
-
-        serial1_ =
-            new LinuxHardwareSerial(
-                port.c_str(),
-                B230400);
-
-        bridge1_ =
-            new SerialBridge(serial1_);
-
-        bridge1_->add_frame(
-            0,
-            &joy_msg_);
-
-        bridge1_->add_frame(
-            1,
-            &response_msg_);
-
-
-        RCLCPP_INFO(
-            get_logger(),
-            "SerialBridge Connected: Leonardo");
-
-
-        //==========================================
         // MEGA
         //==========================================
 
         serial2_ =
             new LinuxHardwareSerial(
-                SERIAL_PATH_2,
+                port.c_str(),
                 B115200);
 
         bridge2_ =
@@ -316,6 +265,24 @@ private:
             "SerialBridge Connected: MEGA");
 
         return true;
+    }
+
+    float approach_value(float current, float target, float step)
+    {
+        if (current < target)
+            return std::min(current + step, target);
+        if (current > target)
+            return std::max(current - step, target);
+        return current;
+    }
+
+    void update_dpad_control(float dt)
+    {
+        const float step = DPAD_ACCELERATION * dt;
+        dpad_current_x_ = approach_value(dpad_current_x_, dpad_target_x_, step);
+        dpad_current_y_ = approach_value(dpad_current_y_, dpad_target_y_, step);
+        mega_msg_.data.joyX = static_cast<int16_t>(std::round(dpad_current_x_));
+        mega_msg_.data.joyY = static_cast<int16_t>(std::round(dpad_current_y_));
     }
 
 
@@ -358,116 +325,71 @@ private:
         if (msg->buttons.size() < 15)
             return;
 
-
-        //==========================================
-        // スティック
-        //==========================================
-
         int16_t stickX =
-            static_cast<int16_t>(
-                -msg->axes[0] * MAX_VALUE);
-
+            static_cast<int16_t>(-msg->axes[0] * MAX_VALUE);
         int16_t stickY =
-            static_cast<int16_t>(
-                -msg->axes[1] * MAX_VALUE);
-
+            static_cast<int16_t>(-msg->axes[1] * MAX_VALUE);
         int16_t stickRot =
-            static_cast<int16_t>(
-                -msg->axes[2] * MAX_VALUE);
+            static_cast<int16_t>(-msg->axes[2] * MAX_VALUE);
 
-
-        //==========================================
-        // デッドゾーン
-        //==========================================
-
-        const int STICK_THRESHOLD = 20;
-
+        constexpr int STICK_THRESHOLD = 20;
         if (std::abs(stickX) <= STICK_THRESHOLD)
             stickX = 0;
-
         if (std::abs(stickY) <= STICK_THRESHOLD)
             stickY = 0;
-
         if (std::abs(stickRot) <= STICK_THRESHOLD)
             stickRot = 0;
 
-
-        //==========================================
-        // 十字キー
-        //==========================================
+        const bool dpadUp = msg->buttons[11];
+        const bool dpadDown = msg->buttons[12];
+        const bool dpadLeft = msg->buttons[13];
+        const bool dpadRight = msg->buttons[14];
 
         int16_t dpadX = 0;
         int16_t dpadY = 0;
-
-        bool dpadUp =
-            msg->buttons[11];
-
-        bool dpadDown =
-            msg->buttons[12];
-
-        bool dpadLeft =
-            msg->buttons[13];
-
-        bool dpadRight =
-            msg->buttons[14];
-
-
         if (dpadUp && !dpadDown)
             dpadY = DPAD_VALUE;
-
         else if (dpadDown && !dpadUp)
             dpadY = -DPAD_VALUE;
 
-
         if (dpadLeft && !dpadRight)
             dpadX = -DPAD_VALUE;
-
         else if (dpadRight && !dpadLeft)
             dpadX = DPAD_VALUE;
 
-
-        //==========================================
-        // スティック・十字キー切り替え
-        //==========================================
-
-        bool stickMoving =
-            (stickX != 0) ||
-            (stickY != 0) ||
-            (stickRot != 0);
-
-        bool dpadMoving =
-            (dpadX != 0) ||
-            (dpadY != 0);
-
+        const bool stickMoving =
+            stickX != 0 || stickY != 0 || stickRot != 0;
+        const bool dpadMoving = dpadX != 0 || dpadY != 0;
 
         if (stickMoving && dpadMoving)
         {
-            joy1_data_.joyX = 0;
-            joy1_data_.joyY = 0;
-            joy1_data_.joyRot = 0;
+            mega_msg_.data.joyX = 0;
+            mega_msg_.data.joyY = 0;
+            mega_msg_.data.joyRot = 0;
+            dpad_target_x_ = 0.0f;
+            dpad_target_y_ = 0.0f;
+            dpad_current_x_ = 0.0f;
+            dpad_current_y_ = 0.0f;
+            stick_control_active_ = false;
         }
-
         else if (stickMoving)
         {
-            joy1_data_.joyX = stickX;
-            joy1_data_.joyY = stickY;
-            joy1_data_.joyRot = stickRot;
+            mega_msg_.data.joyX = stickX;
+            mega_msg_.data.joyY = stickY;
+            mega_msg_.data.joyRot = stickRot;
+            dpad_target_x_ = 0.0f;
+            dpad_target_y_ = 0.0f;
+            dpad_current_x_ = 0.0f;
+            dpad_current_y_ = 0.0f;
+            stick_control_active_ = true;
         }
-
-        else if (dpadMoving)
-        {
-            joy1_data_.joyX = dpadX;
-            joy1_data_.joyY = dpadY;
-            joy1_data_.joyRot = 0;
-        }
-
         else
         {
-            joy1_data_.joyX = 0;
-            joy1_data_.joyY = 0;
-            joy1_data_.joyRot = 0;
+            dpad_target_x_ = static_cast<float>(dpadX);
+            dpad_target_y_ = static_cast<float>(dpadY);
+            mega_msg_.data.joyRot = 0;
+            stick_control_active_ = false;
         }
-
 
         //==========================================
         // Controller 1 → MEGA
@@ -536,22 +458,6 @@ private:
             return;
 
 
-        //==========================================
-        // Controller 2 → Leonardo
-        //==========================================
-
-        joy1_data_.buttonGear =
-            static_cast<uint8_t>(
-                msg->buttons[0]);
-        
-        joy1_data_.buttonGearBack = 
-            static_cast<uint8_t>(
-                msg->buttons[3]);
-
-        joy1_data_.buttonSol =
-            static_cast<uint8_t>(
-                msg->buttons[1]);
-
 
         //==========================================
         // Controller 2 → MEGA
@@ -573,13 +479,23 @@ private:
             static_cast<uint8_t>(
                 msg->buttons[5]);
 
-        mega_msg_.data.buttonLookUp =
-            static_cast<uint8_t>(
-                msg->buttons[13]);
 
+                /*遅延が発生するため、射出角度の操作はなし
+                //遅延の原因は、Controller2のスティック操作がArduino Megaに送信されるまでに時間がかかるためです。
+                ///射出角度の操作はリアルタイム性が求められるため、遅延が発生すると操作感が悪くなります。
+                //そのため、射出角度の操作は削除しました。
+        // LT（axes[4]）：射出角度 DOWN
         mega_msg_.data.buttonLookDown =
             static_cast<uint8_t>(
-                msg->buttons[14]);
+                msg->axes[4] > 0.5f);
+
+        // RT（axes[5]）：射出角度 UP
+        mega_msg_.data.buttonLookUp =
+            static_cast<uint8_t>(
+                msg->axes[5] > 0.5f);
+                */
+        mega_msg_.data.buttonLookDown = 0;
+        mega_msg_.data.buttonLookUp = 0;
     }
 
 
@@ -604,7 +520,18 @@ private:
                 .count();
 
         if (elapsed < 3)
+        {
+            last_dpad_update_time_ = now;
             return;
+        }
+
+        const float dt =
+            std::chrono::duration<float>(
+                now - last_dpad_update_time_).count();
+        last_dpad_update_time_ = now;
+
+        if (!stick_control_active_)
+            update_dpad_control(dt);
 
 
         //==========================================
@@ -623,6 +550,14 @@ private:
             if (controller1_connected_)
             {
                 controller1_connected_ = false;
+                dpad_target_x_ = 0.0f;
+                dpad_target_y_ = 0.0f;
+                dpad_current_x_ = 0.0f;
+                dpad_current_y_ = 0.0f;
+                stick_control_active_ = false;
+                mega_msg_.data.joyX = 0;
+                mega_msg_.data.joyY = 0;
+                mega_msg_.data.joyRot = 0;
 
                 RCLCPP_WARN(
                     get_logger(),
@@ -704,17 +639,6 @@ private:
         //==========================================
 
         bridge2_->update();
-        bridge1_->update();
-
-
-        //==========================================
-        // Leonardoへ送信
-        //==========================================
-
-        joy_msg_.data =
-            joy1_data_;
-
-        bridge1_->write(0);
 
 
         //==========================================
@@ -723,40 +647,7 @@ private:
 
         bridge2_->write(0);
 
-        static int debug_count = 0;
-
-        debug_count++;
-
-
-        if (debug_count >= 50)
-        {
-            RCLCPP_INFO(
-            get_logger(),
-            "MEGA TX: A=%d B=%d X=%d ROT=%d HAND=%d  BACK=%d CAMUP=%d CAMDOWN=%d ROLL=%d LOOKUP=%d LOOKDOWN=%d",
         
-            mega_msg_.data.buttonA,
-            mega_msg_.data.buttonB,
-            mega_msg_.data.buttonX,
-
-            mega_msg_.data.buttonCollectROT,
-            mega_msg_.data.buttonCollectHand,
-            mega_msg_.data.buttonCollectBack,
-
-            mega_msg_.data.buttonCamUP,
-            mega_msg_.data.buttonCamDOWN,
-            mega_msg_.data.buttonRollGo,
-            mega_msg_.data.buttonRollBack,
-            mega_msg_.data.buttonLookUp,
-            mega_msg_.data.buttonLookDown
-            );
-            RCLCPP_INFO(
-            get_logger(),
-            "sizeof(JoyData_t) = %zu",
-            sizeof(JoyData_t)
-            );
-
-            debug_count = 0;
-        }
     }
 };
 
